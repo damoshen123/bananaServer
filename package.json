@@ -1,0 +1,15 @@
+{
+  "name": "huggingface-wss-server",
+  "version": "1.0.0",
+  "description": "A WebSocket proxy server for Hugging Face Spaces.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "copy-of-gemini-image-editor": "file:..",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "ws": "^8.17.0"
+  }
+}
