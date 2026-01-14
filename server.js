@@ -8,6 +8,14 @@ const PORT = process.env.PORT || 8008;
 app.use(express.json({ limit: '50mb' }));
 app.use(cors());
 
+// --- Available Models ---
+const AVAILABLE_MODELS = [
+    { id: 'gemini-2.5-flash-image', object: 'model', created: 1700000000, owned_by: 'google' },
+    { id: 'gemini-3-pro-image', object: 'model', created: 1700000000, owned_by: 'google' },
+    { id: 'imagen-4.0-generate-001', object: 'model', created: 1700000000, owned_by: 'google' },
+    { id: 'imagen-4.0-ultra-generate-001', object: 'model', created: 1700000000, owned_by: 'google' },
+];
+
 // --- State Management ---
 
 // Queue for incoming generation tasks
@@ -21,7 +29,7 @@ const allClients = new Map();
 
 // --- Middleware for API Key Authentication ---
 const apiKeyAuth = (req, res, next) => {
-    const apiKey = process.env.API_KEY|| '123456';
+    const apiKey = process.env.API_KEY || '123456';
     if (apiKey) {
         const authHeader = req.headers.authorization;
         if (!authHeader || authHeader !== `Bearer ${apiKey}`) {
@@ -77,7 +85,7 @@ app.get('/api/get-task', (req, res) => {
         const staleRes = availableClients.splice(staleClientIndex, 1)[0];
         staleRes.end(); // Explicitly end the stale response
     }
-    
+
     res.clientId = clientId; // Attach ID to the response object for tracking
     allClients.set(clientId, res);
     availableClients.push(res);
@@ -121,7 +129,7 @@ app.post('/api/submit-task', (req, res) => {
         // Check for rate limit error (429)
         if (error.status === 429) {
             console.warn(`[${new Date().toISOString()}] Job ${jobId} failed with 429 on client ${job.assignedClientId}. Attempting retry.`);
-            
+
             job.triedClients.add(job.assignedClientId);
 
             // New failure condition: Check if all currently connected clients have tried and failed this job.
@@ -129,8 +137,8 @@ app.post('/api/submit-task', (req, res) => {
             const allTried = allClientIds.every(id => job.triedClients.has(id));
 
             if (allClientIds.length > 0 && allTried) {
-                 console.error(`[${new Date().toISOString()}] Job ${jobId} has failed on all ${allClientIds.length} connected clients. Returning 429 to user.`);
-                 job.res.status(429).json({
+                console.error(`[${new Date().toISOString()}] Job ${jobId} has failed on all ${allClientIds.length} connected clients. Returning 429 to user.`);
+                job.res.status(429).json({
                     error: 'Too Many Requests: All available clients are rate-limited.',
                     jobId: jobId,
                     details: `Failed on clients: ${Array.from(job.triedClients).join(', ')}`
@@ -142,11 +150,11 @@ app.post('/api/submit-task', (req, res) => {
             // Re-queue the task at the front for immediate re-dispatch
             taskQueue.unshift({ jobId, ...job.taskData });
             console.log(`[${new Date().toISOString()}] Job ${jobId} re-queued for another attempt.`);
-            
+
             // The client that failed is now free, so it will re-poll and be added back to the pool.
             // We can try dispatching again immediately.
             dispatchTasks();
-            
+
             return res.status(200).send('Acknowledged, task re-queued.');
         } else {
             // For any other error, fail the job immediately
@@ -163,15 +171,45 @@ app.post('/api/submit-task', (req, res) => {
 
     // --- Success Case ---
     if (result) {
-        // Respond to the original external request
+        // Build OpenAI-compatible response
+        const content = [];
+
+        // Add text content if present
+        if (result.text) {
+            content.push({ type: 'text', text: result.text });
+        }
+
+        // Add image content if present
+        if (result.imageUrl) {
+            content.push({
+                type: 'image_url',
+                image_url: { url: result.imageUrl }
+            });
+        }
+
+        // Respond with standard OpenAI format
         job.res.status(200).json({
-            jobId,
+            id: jobId,
+            object: 'chat.completion',
+            created: Math.floor(Date.now() / 1000),
             model: job.taskData.model,
-            resultUrl: result.imageUrl, // Assuming the client sends back this structure
+            choices: [{
+                index: 0,
+                message: {
+                    role: 'assistant',
+                    content: content
+                },
+                finish_reason: 'stop'
+            }],
+            usage: {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0
+            }
         });
         delete pendingJobs[jobId];
     }
-    
+
     // Acknowledge the submission from the client
     res.status(200).send('Task result received');
 });
@@ -181,25 +219,42 @@ const handleApiRequest = (req, res, taskData) => {
     const jobId = crypto.randomBytes(16).toString('hex');
     console.log(`[${new Date().toISOString()}] Received new job ${jobId}`);
 
-    pendingJobs[jobId] = { 
-        req, 
-        res, 
+    pendingJobs[jobId] = {
+        req,
+        res,
         taskData,
         retries: 0,
         triedClients: new Set() // Keep track of clients that failed this job
     };
-    
+
     taskQueue.push({ jobId, ...taskData });
-    
+
     dispatchTasks(); // Attempt to dispatch the new task immediately
 };
 
 // 3. OpenAI-compatible endpoint
 app.post('/v1/chat/completions', apiKeyAuth, (req, res) => {
-    const { model, messages, history, config } = req.body;
-    
-    // The task data is the full body, as the client knows how to parse it
-    const taskData = { model, messages, history, config };
+    const { model, messages, config } = req.body;
+
+    // Convert OpenAI messages format to original history format for frontend client
+    let history = [];
+    if (messages && Array.isArray(messages)) {
+        history = messages.map(msg => {
+            // Convert role: 'assistant' back to 'model'
+            const role = msg.role === 'assistant' ? 'model' : msg.role;
+            // Convert content to parts
+            let parts = [];
+            if (Array.isArray(msg.content)) {
+                parts = msg.content;
+            } else if (typeof msg.content === 'string') {
+                parts = [{ type: 'text', text: msg.content }];
+            }
+            return { role, parts };
+        }).filter(entry => entry.parts.length > 0);
+    }
+
+    // The task data uses original history format for frontend client compatibility
+    const taskData = { model, history, config };
 
     handleApiRequest(req, res, taskData);
 });
@@ -234,10 +289,18 @@ const vertexPredictHandler = (req, res) => {
 app.post('/v1beta/models/imagen-4.0-:model(*)', apiKeyAuth, vertexPredictHandler);
 
 
+// OpenAI-compatible models endpoint
+app.get('/v1/models', apiKeyAuth, (req, res) => {
+    res.status(200).json({
+        object: 'list',
+        data: AVAILABLE_MODELS
+    });
+});
+
 // Health check endpoint
 app.get('/', (req, res) => {
-    res.status(200).json({ 
-        status: 'ok', 
+    res.status(200).json({
+        status: 'ok',
         message: 'Hugging Face WSS Server is running.',
         timestamp: new Date().toISOString()
     });
